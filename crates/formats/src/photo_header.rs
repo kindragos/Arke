@@ -8,7 +8,8 @@
 //! Only headers are read, a few small reads per file whatever its size: a JPEG's segments up to
 //! its frame header (its EXIF block among them), a PNG's header and chunks before the image data,
 //! a WebP's chunks, a GIF's or BMP's fixed header, a JPEG XL's codestream header (#1661), the
-//! start of a TIFF or a camera's raw file.
+//! meta box of a still image of the ISO media family (HEIC, AVIF) for the size it gives its
+//! primary item (#3365), the start of a TIFF or a camera's raw file.
 //! The orientation EXIF gives is applied, so the size is the one the picture is shown at.
 //! Formats it doesn't know, and damaged headers, give `None`; nothing panics.
 
@@ -109,7 +110,9 @@ pub fn read<R: Read + Seek + ?Sized>(r: &mut R) -> Option<PhotoHeader> {
             ..,
         ] => webp(r, len),
         _ if first.starts_with(b"FUJIFILMCCD-RAW") => raf(r, &first, len),
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => cr3(r, len),
+        // CR3 keeps its EXIF in boxes of its own; the rest of the family (HEIC, AVIF) keeps the
+        // picture's size in its meta box instead (#3365).
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => heif(r, len).or_else(|| cr3(r, len)),
         _ => {
             let head = read_at(r, 0, TIFF_HEAD, len)?;
             PhotoHeader::from_summary(&exif::summary(&head)?)
@@ -216,6 +219,10 @@ fn jpeg_header(info: &JpegInfo) -> Option<PhotoHeader> {
 
 fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn u16_be(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
 
 fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
@@ -378,6 +385,148 @@ fn cr3<R: Read + Seek + ?Sized>(r: &mut R, len: u64) -> Option<PhotoHeader> {
     })
 }
 
+/// How much of an ISO media file's start is read for its meta box. HEIC and AVIF keep theirs
+/// small; a collection of many items can make it grow past a still image's few KB.
+const ISOBMFF_HEAD: u64 = 512 * 1024;
+
+/// One of the properties an ISO media file's `ipco` box keeps for its items.
+enum Prop {
+    /// An `ispe`: the item's width and height.
+    Size(u32, u32),
+    /// An `irot`: quarter-turns counterclockwise to show the item by (a 1 or a 3 swaps the size).
+    Turn(u8),
+    /// Anything else (`pixi`, the codec's, ...): no say in the size.
+    Other,
+}
+
+/// A still image of the ISO media family (HEIC, AVIF): the size its meta box gives the primary
+/// item through the `ispe` property associated with it, turned by an `irot` one (#3365). A
+/// sequence, a collection without a still image, and damaged headers give `None`. What the
+/// picture was taken isn't read: the EXIF sits in an item's payload, not worth fetching for the
+/// day alone (the size is what the meta box already carries).
+fn heif<R: Read + Seek + ?Sized>(r: &mut R, len: u64) -> Option<PhotoHeader> {
+    let head = read_at(r, 0, ISOBMFF_HEAD, len)?;
+    // `meta` is a full box: its version and flags come first, then the records about the items.
+    let meta = boxes(&head)
+        .find_map(|(name, body)| (name == *b"meta").then_some(body))?
+        .get(4..)?;
+    // The item the file is a picture of (`pitm`): a u16 when its version is 0, a u32 after that.
+    let pitm = boxes(meta).find_map(|(name, body)| (name == *b"pitm").then_some(body))?;
+    let item = if *pitm.first()? == 0 {
+        u32::from(u16_be(pitm, 4)?)
+    } else {
+        u32_be(pitm, 4)?
+    };
+    // The properties, indexed by where they sit in `ipco` (1-based, every kind counting).
+    let ipco = boxes(meta)
+        .find_map(|(name, body)| (name == *b"iprp").then_some(body))
+        .and_then(|iprp| boxes(iprp).find_map(|(name, body)| (name == *b"ipco").then_some(body)))?;
+    let mut props = Vec::new();
+    for (name, body) in boxes(ipco) {
+        let prop = match name {
+            _ if name == *b"ispe" => Prop::Size(u32_be(body, 4)?, u32_be(body, 8)?),
+            // `irot` is a full box whose byte after the version and flags holds the angle in its
+            // two high bits.
+            _ if name == *b"irot" => Prop::Turn(body.get(4)? >> 6),
+            _ => Prop::Other,
+        };
+        props.push(prop);
+    }
+    // The associations (`ipma`, also inside `iprp`): per item, the properties it has, by index. A
+    // version of 1 gives wider item ids, a flag's first bit wider indexes; an index of 0 says
+    // nothing and isn't a property. The first `ispe` the primary item carries is its size, an
+    // `irot` alongside it turns what is shown.
+    let mut size = None;
+    let mut turn = None;
+    for (_, iprp) in boxes(meta).filter(|(name, _)| *name == *b"iprp") {
+        for (_, body) in boxes(iprp).filter(|(name, _)| *name == *b"ipma") {
+            let version = *body.first()?;
+            // The flags are the three bytes after it; their first bit asks for wide indexes.
+            let wide_indexes = body.get(3)? & 1 == 1;
+            let count = u32_be(body, 4)?;
+            let mut at = 8; // version and flags, then the count of entries.
+            for _ in 0..count {
+                let (id, step) = if version == 0 {
+                    (u32::from(u16_be(body, at)?), 2)
+                } else {
+                    (u32_be(body, at)?, 4)
+                };
+                at += step;
+                let associations = usize::from(*body.get(at)?);
+                at += 1;
+                if id != item {
+                    // Not the primary item's entry; its associations are skipped over whole.
+                    at += associations * if wide_indexes { 2 } else { 1 };
+                    continue;
+                }
+                for _ in 0..associations {
+                    let index = if wide_indexes {
+                        u16_be(body, at)? & 0x7FFF
+                    } else {
+                        u16::from(*body.get(at)?) & 0x7F
+                    };
+                    at += if wide_indexes { 2 } else { 1 };
+                    // An index of 0 says nothing; one past the properties is a damaged record,
+                    // which says nothing either.
+                    match index
+                        .checked_sub(1)
+                        .and_then(|at| props.get(usize::from(at)))
+                    {
+                        Some(Prop::Size(width, height)) if size.is_none() => {
+                            size = Some((*width, *height));
+                        }
+                        Some(Prop::Turn(angle)) if turn.is_none() => turn = Some(*angle),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let (width, height) = size?;
+    match turn {
+        Some(1 | 3) => Some(PhotoHeader {
+            width: height,
+            height: width,
+            taken: None,
+        }),
+        _ => Some(PhotoHeader {
+            width,
+            height,
+            taken: None,
+        }),
+    }
+}
+
+/// The sequence of boxes in `bytes` (an ISO media file holds its records in them): each is a
+/// 4-byte big-endian size counting itself and its name, then the body. A size of 1 means the real
+/// one is 8 bytes wider after the name (`largesize`); one of 0 means `to the end of the file`,
+/// which only the outermost box may say. A box too small for its header or running past `bytes`
+/// ends the walk: a damaged file gives what came before it, and the parser gives `None` rather
+/// than nonsense.
+fn boxes(bytes: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at + 8 > bytes.len() {
+            return None;
+        }
+        let mut size = usize::try_from(u32_be(bytes, at)?).ok()?;
+        let name = bytes[at + 4..at + 8].try_into().ok()?;
+        let mut header = 8;
+        if size == 1 {
+            let wide = u64::from_be_bytes(bytes.get(at + 8..at + 16)?.try_into().ok()?);
+            size = usize::try_from(wide).ok()?;
+            header = 16;
+        }
+        let end = at.checked_add(size)?;
+        if size < header || end > bytes.len() {
+            return None;
+        }
+        let box_ = (name, &bytes[at + header..end]);
+        at = end;
+        Some(box_)
+    })
+}
+
 /// The body of the first box named `name` in `bytes` (its 4-byte big-endian size comes before the
 /// name, and counts the 8 bytes of both).
 pub(crate) fn box_body(bytes: &[u8], name: [u8; 4]) -> Option<&[u8]> {
@@ -438,6 +587,56 @@ pub mod fixtures {
         w.u32(0);
         w.0.extend_from_slice(&date);
         w.0
+    }
+
+    /// The start of an AVIF `width`×`height`, its `turn` the quarter-turns an `irot` gives: an
+    /// `ftyp` box, then a `meta` one whose `ipco` keeps a `pixi` property, the `ispe` with the
+    /// size and an `irot` when turned, and an `ipma` that gives those two to the one item — as a
+    /// real file lays them out (an `hdlr` and a `pitm` along). No picture data: only what the
+    /// header reads.
+    pub fn avif_head(width: u32, height: u32, turn: Option<u8>) -> Vec<u8> {
+        fn box_(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(body.len() + 8).unwrap_or(0).to_be_bytes();
+            let mut out = size.to_vec();
+            out.extend_from_slice(name);
+            out.extend_from_slice(body);
+            out
+        }
+        let mut ispe_body = vec![0u8; 4];
+        ispe_body.extend_from_slice(&width.to_be_bytes());
+        ispe_body.extend_from_slice(&height.to_be_bytes());
+        let mut ipco = box_(b"pixi", &[0, 0, 0, 0, 1, 8]);
+        ipco.extend_from_slice(&box_(b"ispe", &ispe_body));
+        if let Some(turn) = turn {
+            ipco.extend_from_slice(&box_(b"irot", &[0, 0, 0, 0, turn << 6]));
+        }
+        // The `ispe` is property 2 (a `pixi` sits before it), the `irot` property 3 when there.
+        let mut associations = vec![2u8];
+        if turn.is_some() {
+            associations.push(3);
+        }
+        let mut ipma = vec![0u8, 0, 0, 0]; // version 0, flags 0 (indexes a byte wide).
+        ipma.extend_from_slice(&1u32.to_be_bytes()); // one entry,
+        ipma.extend_from_slice(&1u16.to_be_bytes()); // for item 1,
+        ipma.push(u8::try_from(associations.len()).unwrap_or(0));
+        ipma.extend_from_slice(&associations);
+        let mut meta = vec![0u8; 4]; // a full box's version and flags.
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"pict");
+        hdlr.extend_from_slice(&[0; 9]);
+        meta.extend_from_slice(&box_(b"hdlr", &hdlr));
+        meta.extend_from_slice(&box_(b"pitm", &[0, 0, 0, 0, 0, 1]));
+        let mut iprp = box_(b"ipco", &ipco);
+        iprp.extend_from_slice(&box_(b"ipma", &ipma));
+        meta.extend_from_slice(&box_(b"iprp", &iprp));
+        let mut ftyp_body = b"avif".to_vec();
+        ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"avif");
+        ftyp_body.extend_from_slice(b"mif1");
+        ftyp_body.extend_from_slice(b"miaf");
+        let mut out = box_(b"ftyp", &ftyp_body);
+        out.extend_from_slice(&box_(b"meta", &meta));
+        out
     }
 
     /// The start of a JPEG `width`×`height` with that EXIF block: SOI, APP1, a quantization
@@ -545,6 +744,27 @@ mod tests {
             header(container(&sideways)).map(|h| (h.width, h.height)),
             Some((3000, 4000))
         );
+    }
+
+    /// A still image of the ISO media family gives the size its meta box says, turned by an
+    /// `irot`; a truncated or damaged one gives nothing (#3365).
+    #[test]
+    fn an_avif_gives_its_meta_box_size_turned_by_its_irot() {
+        use crate::photo_header::fixtures::avif_head;
+        let got = header(avif_head(160, 90, Some(1))).unwrap();
+        assert_eq!((got.width, got.height, got.taken), (90, 160, None));
+        let upright = header(avif_head(4000, 3000, None)).unwrap();
+        assert_eq!((upright.width, upright.height), (4000, 3000));
+        let flipped = header(avif_head(4000, 3000, Some(3))).unwrap();
+        assert_eq!((flipped.width, flipped.height), (3000, 4000));
+        // A quarter-turn that isn't one leaves the size as it is stored.
+        let unturned = header(avif_head(4000, 3000, Some(2))).unwrap();
+        assert_eq!((unturned.width, unturned.height), (4000, 3000));
+        // A meta box that claims more than the file holds: nothing, not a guess.
+        let mut damaged = avif_head(400, 300, None);
+        let at = damaged.len() - 20;
+        damaged[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(header(damaged), None);
     }
 
     /// A raw file's start is a TIFF: the size is EXIF's or the largest directory's, the day

@@ -961,6 +961,27 @@ fn dimensions_column_shows_a_jpeg_xl_size(cx: &mut TestAppContext) {
     });
 }
 
+/// An AVIF file's size is read from its meta box like a PNG's, though Arke can't decode it
+/// (#3365).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn dimensions_column_shows_an_avif_size(cx: &mut TestAppContext) {
+    let dir = r"C:\dim3365";
+    let fs = FakeFs::new();
+    let bytes = arke_core::photo_header::fixtures::avif_head(400, 300, None);
+    fs.set_content(format!(r"{dir}\photo.avif"), bytes.clone());
+    fs.insert_dir(dir, vec![file("photo.avif", bytes.len() as u64)]);
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), dir);
+    wait_until(cx, &view, "load", loaded(dir));
+    change_settings(cx, |st| st.show_dimensions = true);
+    wait_screen(cx, "size read", |cx| {
+        screen::connect(cx);
+        screen::Screen::read(cx)
+            .with_role("ListBoxOption")
+            .any(|n| n.label().contains(", 400 \u{d7} 300, "))
+    });
+}
+
 /// #151: a click on the Dimensions header sorts by pixel count, largest first (not by width or
 /// by file size), once every picture's header is read.
 #[gpui::test]
