@@ -3027,6 +3027,18 @@ mod tests {
             crate::shell::failure_text(&other),
             t!("error.path", path = "odd.bin", error = "Some reason")
         );
+        // A read-only item on a drive mounted read-only names the disk: the write-protected
+        // card refused the write, whatever the file's own attributes are (#3349).
+        let mut disk = failure(&at("less.exe"), FailReason::ReadOnly);
+        assert_eq!(
+            crate::shell::failure_text(&disk),
+            t!("fail.read_only", name = "less.exe")
+        );
+        disk.read_only_volume = Some("BACKUP".into());
+        assert_eq!(
+            crate::shell::failure_text(&disk),
+            t!("fail.disk_write_protected", disk = "BACKUP")
+        );
         let many = [
             denied,
             other,

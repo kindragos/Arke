@@ -922,7 +922,7 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// `X:\` of a drive-letter path; `None` for anything else (shares, device paths).
-fn drive_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn drive_root(path: &Path) -> Option<PathBuf> {
     use std::path::{Component, Prefix};
     match path.components().next()? {
         Component::Prefix(prefix) => match prefix.kind() {

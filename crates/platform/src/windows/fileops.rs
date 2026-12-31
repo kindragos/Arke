@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use arke_core::wide;
 use windows::Win32::Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE};
+use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows::Win32::System::Com::{
     COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
     CoUninitialize,
@@ -293,7 +294,8 @@ pub(crate) fn explain_calls() -> usize {
 /// Adds which programs hold the first few items that failed because they were in use, so the
 /// report can say "in use by Word (PID 1234)". An "access denied" item that turns out to be held
 /// by a program (a running .exe, a file mapped into memory) is reported as in use: closing that
-/// program is what fixes it. Background thread.
+/// program is what fixes it. A "read-only" item on a drive Windows mounted read-only gets the
+/// drive's label, so the report names the disk, not the file (#3349). Background thread.
 pub(crate) fn explain(failed: &mut [ItemFailure]) {
     use arke_core::failure::FailReason;
     #[cfg(test)]
@@ -308,6 +310,47 @@ pub(crate) fn explain(failed: &mut [ItemFailure]) {
             failure.reason = FailReason::InUse;
         }
     }
+    for failure in failed
+        .iter_mut()
+        .filter(|f| f.reason == FailReason::ReadOnly && f.read_only_volume.is_none())
+        .take(EXPLAIN_MAX)
+    {
+        failure.read_only_volume = read_only_volume(&failure.path);
+    }
+}
+
+/// The label of the drive `path` is on when Windows mounted it read-only (`None` when it
+/// didn't, or the drive doesn't say): a write to a write-protected card fails with "read-only"
+/// whatever the file's own attributes are, so the report can name the disk instead of the file
+/// (#3349). Background threads only: removable drives can block.
+fn read_only_volume(path: &Path) -> Option<String> {
+    // `GetVolumeInformationW`'s volume-read-only flag, which the `windows` crate doesn't name.
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    let root = crate::windows::fast_recycle::drive_root(path)?;
+    let root = wide(root.as_os_str());
+    let mut name = [0u16; 261];
+    let mut flags = 0u32;
+    // SAFETY: root is NUL-terminated; name is sized correctly and flags is a valid out pointer.
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut name),
+            None,
+            None,
+            Some(&raw mut flags),
+            None,
+        )
+        .ok()?;
+    }
+    if flags & FILE_READ_ONLY_VOLUME == 0 {
+        return None;
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let label = String::from_utf16_lossy(&name[..len]);
+    if !label.is_empty() {
+        return Some(label);
+    }
+    Some(String::from_utf16_lossy(&root[..root.len() - 1]))
 }
 
 thread_local! {

@@ -514,6 +514,14 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
         FailReason::InUse => t!("fail.in_use", name = name),
         FailReason::AccessDenied => t!("fail.access_denied", name = name),
         FailReason::StillBusy => t!("fail.still_busy", name = name),
+        // A write-protected disk refuses every write with "read-only", whatever the file's own
+        // attributes are: name the disk, as the file did nothing (#3349).
+        FailReason::ReadOnly if failure.read_only_volume.is_some() => {
+            t!(
+                "fail.disk_write_protected",
+                disk = failure.read_only_volume.as_deref().unwrap_or_default()
+            )
+        }
         FailReason::ReadOnly => t!("fail.read_only", name = name),
         FailReason::PathTooLong => t!("fail.too_long", name = name),
         FailReason::NameTooLong => t!("fail.name_too_long", name = name),

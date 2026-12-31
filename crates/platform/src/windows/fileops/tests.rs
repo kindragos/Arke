@@ -1546,3 +1546,12 @@ fn bulk_delete_timing() {
         }
     }
 }
+
+/// A writable drive isn't reported read-only, and a path without a drive letter (a share)
+/// says nothing about a volume (#3349).
+#[test]
+fn read_only_volumes_are_not_invented() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(read_only_volume(dir.path()), None);
+    assert_eq!(read_only_volume(Path::new(r"\\server\share\x.txt")), None);
+}

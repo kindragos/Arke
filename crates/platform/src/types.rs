@@ -151,6 +151,10 @@ pub struct ItemFailure {
     /// The system's error code as it was given (a Win32 error, or an HRESULT), when there was
     /// one: what the operation's log line groups failures by ([`crate::op_summary`]).
     pub code: Option<u32>,
+    /// The label of the drive the item is on when Windows mounted that drive read-only
+    /// (`None` when it didn't): a write to a write-protected card fails with "read-only"
+    /// whatever the file's own attributes are, so the report can name the disk (#3349).
+    pub read_only_volume: Option<String>,
 }
 
 impl ItemFailure {
@@ -162,6 +166,7 @@ impl ItemFailure {
             detail,
             holders: Vec::new(),
             code: None,
+            read_only_volume: None,
         }
     }
 
