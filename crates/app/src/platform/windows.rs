@@ -18,6 +18,7 @@ pub(crate) mod placeholders;
 mod remote_clip;
 mod remote_drop;
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1156,6 +1157,15 @@ fn handler_string(path: &Path, what: windows::Win32::UI::Shell::ASSOCSTR) -> Opt
     arke_platform::windows::assoc::associated(&format!(".{ext}"), ASSOCF_NONE, what, None)
 }
 
+/// Files that go to their program in one call: they don't start themselves, and Windows
+/// counts their path as short enough (`open` shortens paths past `MAX_PATH`). The count is
+/// UTF-16 code units, the way Windows measures, not `len()`'s bytes: a path of Chinese
+/// characters takes several bytes a unit, and 104 units reached 240 bytes, splitting it off
+/// the group (#3415). Pure.
+fn opens_together(path: &Path) -> bool {
+    !crate::shell::runs_itself(path) && path.as_os_str().encode_wide().count() < 240
+}
+
 impl Shell for WinShell {
     fn quick_access_pinned(&self) -> Option<Vec<PathBuf>> {
         quick_access::read_pins()
@@ -1520,7 +1530,7 @@ impl Shell for WinShell {
         // shortcuts), and paths past `MAX_PATH` (which `open` shortens), open one by one as
         // before.
         let groups = crate::shell::open_groups(paths, |path| {
-            if crate::shell::runs_itself(path) || path.as_os_str().len() >= 240 {
+            if !opens_together(path) {
                 return None;
             }
             handler_progid(path).map(|progid| progid.to_lowercase())
@@ -3887,6 +3897,29 @@ mod tests {
         let s = WinShell.expand_env("%SystemRoot%\\System32");
         assert!(!s.contains('%'), "{s}");
         assert!(WinShell.expand_env("~").len() > 3);
+    }
+
+    /// The group gate counts the path the way Windows does, in UTF-16 code units, not `len()`'s
+    /// bytes (#3415): 80 Chinese characters are 240 bytes — the old check split such a file off
+    /// to open alone — but only 80 units, so it goes in the group. A path long in units is
+    /// still left out, and one that starts itself always is.
+    #[test]
+    fn the_group_gate_counts_code_units_not_bytes() {
+        let name = "视频".repeat(40); // 80 characters, 240 bytes.
+        let path = Path::new(r"G:\films").join(&name).with_extension("mp4");
+        assert!(path.as_os_str().len() >= 240, "the bytes pass the old gate");
+        assert!(
+            path.as_os_str().encode_wide().count() < 240,
+            "the units do not"
+        );
+        assert!(opens_together(&path));
+
+        let long = Path::new(r"G:\films").join("a".repeat(240)).join("b.mp4");
+        assert!(long.as_os_str().encode_wide().count() > 240);
+        assert!(!opens_together(&long));
+
+        let program = Path::new(r"G:\films").join(&name).with_extension("exe");
+        assert!(!opens_together(&program), "starts itself");
     }
 }
 
