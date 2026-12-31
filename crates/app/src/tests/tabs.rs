@@ -5400,6 +5400,61 @@ fn a_double_click_closes_a_tab_when_set_to(cx: &mut TestAppContext) {
     assert_eq!(tab_count(&ws, cx), 2, "a pinned tab stays");
 }
 
+/// The rail's tab (the sidebar collapsed) takes a double click as the full sidebar's rows do
+/// (#3382): with "Double-click closes a tab" on, the second click closes it, a pinned one never.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_rail_tab_closes_on_a_double_click_too(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let fs = folders(&[r"C:\a", r"C:\b", r"C:\c"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "a", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b", r"C:\c"]);
+    change(cx, |st| st.sidebar_collapsed = true);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    // debug_bounds takes static names; the rail tab goes by its title.
+    let rail_b: &'static str = Box::leak("rail b".to_owned().into_boxed_str());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cx.debug_bounds(rail_b).is_none() {
+        assert!(Instant::now() < deadline, "the tab is missing in the rail");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let double_click = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(rail_b).unwrap().center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+    };
+    // Off at first: the tab is only shown, as in the full sidebar.
+    double_click(cx);
+    assert_eq!(tab_count(&ws, cx), 3, "off: the tab is only shown");
+    assert_eq!(active(&ws, cx), 1);
+
+    change(cx, |s| s.double_click_closes_tab = true);
+    double_click(cx);
+    ws.update(cx, |ws, cx| {
+        assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\a")], vec![p(r"C:\c")]]);
+    });
+}
+
 /// A tab on a folder with a custom icon (#274) shows it, as the folder's favorite does (#1176):
 /// the tab asks the favorites' cache for it at the size it draws it.
 #[gpui::test]

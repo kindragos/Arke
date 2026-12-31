@@ -1527,8 +1527,10 @@ impl Sidebar {
             Self::tab_icon(tab, tab.active_pane, custom.flatten())
         };
         rail_button(("rail-tab", ix), icon_el, &title, active)
-            .on_click(self.on_window(move |this, _: &ClickEvent, window, cx| {
-                this.activate(ix, window, cx);
+            // Through `tab_clicked`, as the full sidebar's rows go: it shows the tab as this did,
+            // and its second click closes it with "Double-click closes a tab" on (#3382).
+            .on_click(self.on_window(move |this, e: &ClickEvent, window, cx| {
+                this.tab_clicked(ix, None, e.click_count(), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Middle,
