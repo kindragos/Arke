@@ -341,6 +341,24 @@ fn a_compressed_tar_grows_while_it_is_read() {
     assert!(tree.len() < 3007, "{}", tree.len());
 }
 
+/// A partial interval longer than an `Instant` can hold (`Duration::MAX`, what a caller whose
+/// partial goes nowhere spells as never, #3366) is never due, not an overflow panic on the way
+/// in — which used to kill the extract thread and hang the operation.
+#[test]
+fn a_partial_interval_of_never_is_never_due() {
+    let sb = Sandbox::new("tree-never");
+    let path = sb.0.join("x.tar.gz");
+    write_tar_gz(&path, &ENTRIES);
+    let cancel = AtomicBool::new(false);
+    let options = TreeOptions {
+        partial_every: Duration::MAX,
+        ..tree_opts(&cancel)
+    };
+    let tree = read_tree(&path, ArchiveKind::TarGz, &options).unwrap();
+    assert!(tree.is_complete());
+    assert_eq!(paths(&tree), PATHS);
+}
+
 /// Cancelling doesn't wait for the end of a big item that is only passed over.
 #[test]
 fn cancelling_stops_inside_an_item() {

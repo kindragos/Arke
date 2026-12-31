@@ -124,7 +124,8 @@ pub struct TreeOptions<'a> {
     /// Given what was read so far now and then, for the kinds that are read through.
     pub partial: &'a dyn Fn(ArchiveTree),
     /// The least time between two of them. It grows with the archive, so that making them takes at
-    /// most a tenth of the time.
+    /// most a tenth of the time. Longer than an [`Instant`] can hold (`Duration::MAX`) means they
+    /// are never made.
     pub partial_every: Duration,
     /// Decoder for non-UTF-8 names.
     pub decode_legacy: &'a dyn Fn(&[u8]) -> String,
@@ -629,7 +630,9 @@ struct Growing<'a> {
     opts: &'a TreeOptions<'a>,
     /// How many items there are, for the progress reported while a big one is passed over.
     count: &'a Cell<u64>,
-    /// When the next partial tree is due; never for the kinds that are read at once.
+    /// When the next partial tree is due; never for the kinds that are read at once, or a
+    /// `partial_every` longer than an `Instant` can hold (`Duration::MAX` is how a caller with
+    /// nothing to report spells never, #3366).
     due: Option<Instant>,
 }
 
@@ -644,7 +647,7 @@ impl Growing<'_> {
         if self.due.is_some_and(|due| due <= start) {
             (self.opts.partial)(self.builder.so_far(self.kind, self.stamp));
             let pause = self.opts.partial_every.max(start.elapsed() * 10);
-            self.due = Some(Instant::now() + pause);
+            self.due = Instant::now().checked_add(pause);
         }
         ControlFlow::Continue(())
     }
@@ -690,7 +693,11 @@ pub fn read_tree(
         stamp,
         opts,
         count: &count,
-        due: (!at_once).then(|| Instant::now() + opts.partial_every),
+        // Past what an Instant holds, a partial interval is never due, not an overflow (#3366):
+        // `Duration::MAX` is how a caller whose partial goes nowhere spells never.
+        due: (!at_once)
+            .then(|| Instant::now().checked_add(opts.partial_every))
+            .flatten(),
     };
     let mut facts = ZipFacts {
         replaced: 0,
