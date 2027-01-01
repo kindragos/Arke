@@ -293,18 +293,28 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The time of a Unix listing: a year alone, or a time of day, which says the last six months and
-/// so is in the year it is not ahead of `now` by more than a day.
-fn unix_time(month: u32, day: u32, third: &[u8], now: SystemTime) -> Option<SystemTime> {
+/// so is in the year it is not ahead of `now` by more than a day. `None` for a date that can't
+/// exist; `Some(None)` for one before 1970, which the entry is still listed with, without a time.
+#[expect(
+    clippy::option_option,
+    reason = "a line that can't be read, and a date before 1970, are two answers"
+)]
+fn unix_time(month: u32, day: u32, third: &[u8], now: SystemTime) -> Option<Option<SystemTime>> {
     if third.len() == 4 && is_number(third) {
-        return at(i64::from(number(third)?), month, day, (0, 0, 0));
+        let year = i64::from(number(third)?);
+        if let Some(time) = at(year, month, day, (0, 0, 0)) {
+            return Some(Some(time));
+        }
+        let real = (1..=9999).contains(&year) && day != 0 && day <= days_in_month(year, month);
+        return real.then_some(None);
     }
     let (hour, minute) = clock(third)?;
     let since = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     let this_year = year_of(i64::try_from(since.as_secs() / 86_400).ok()?);
     let limit = now + Duration::from_hours(24);
     match at(this_year, month, day, (hour, minute, 0)) {
-        Some(time) if time <= limit => Some(time),
-        _ => at(this_year - 1, month, day, (hour, minute, 0)),
+        Some(time) if time <= limit => Some(Some(time)),
+        _ => at(this_year - 1, month, day, (hour, minute, 0)).map(Some),
     }
 }
 
@@ -338,7 +348,7 @@ fn parse_unix(line: &[u8], now: SystemTime) -> Option<Item> {
             let Some(time) = unix_time(month, number(day)?, third, now) else {
                 continue;
             };
-            (Some(time), ix + 2)
+            (time, ix + 2)
         } else if let Some(time) = iso_date(date, piece(ix + 1)) {
             (time, ix + 1)
         } else {
@@ -628,6 +638,36 @@ mod tests {
         ] {
             assert_eq!(parse_list(line.as_bytes(), now()), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_date_before_1970_keeps_the_entry_without_a_time() {
+        let list = |line: &str| parse_list(line.as_bytes(), now());
+        // A server that has no time for its folders lists them as 1969-12-31 in a zone east of
+        // UTC; the entries are still there, just without a modification time.
+        let dir = list("drwxrwxrwx   1 unknown unknown             0 Dec  31  1969 sdmc:").unwrap();
+        assert_eq!(
+            (dir.name.as_slice(), dir.kind, dir.modified),
+            (&b"sdmc:"[..], Kind::Dir, None)
+        );
+        let file = list("-rw-r--r--   1 ftp  ftp         5 Dec 31 1969 old.txt").unwrap();
+        assert_eq!(
+            (file.name.as_slice(), file.size, file.modified),
+            (&b"old.txt"[..], 5, None)
+        );
+        // Dates that can't exist are still no line at all.
+        assert_eq!(
+            list("-rw-r--r--   1 ftp  ftp         5 Feb 30 2024 x"),
+            None
+        );
+        assert_eq!(
+            list("-rw-r--r--   1 ftp  ftp         5 Dec 32 1969 x"),
+            None
+        );
+        assert_eq!(
+            list("-rw-r--r--   1 ftp  ftp         5 Foo 31 1969 x"),
+            None
+        );
     }
 
     #[test]
