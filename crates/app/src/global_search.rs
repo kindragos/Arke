@@ -98,6 +98,11 @@ static NET_SERVICES: parking_lot::RwLock<Vec<Arc<IndexService>>> =
 /// [`indexed_tree`]). Weak: turning global search off drops the services, and with them this.
 static LOCAL_SERVICE: parking_lot::RwLock<Weak<IndexSet>> = parking_lot::RwLock::new(Weak::new());
 
+/// Whether "Show hidden items" is on (Settings › Browsing), as the last settings change said.
+/// Searches on threads without a GPUI context (the integration API's `search`, see
+/// [`search_published`]) read it here; the search box reads the setting directly.
+static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// Everything below `dir` from the index of the drive or network location it is in, handed to
 /// `found` as found, so a search there doesn't walk all of it (#563); `None` when no current
 /// index covers it. Background threads only.
@@ -287,6 +292,7 @@ impl GlobalSearch {
         let skip = settings.search_skip_build_dirs;
         // The history's use is read from other threads too (the integration API's `search`).
         crate::search_history::publish_used(settings.search_history);
+        SHOW_HIDDEN.store(settings.show_hidden, Ordering::Relaxed);
         let scope = (
             settings.search_skipped_drives.clone(),
             settings.search_excluded.clone(),
@@ -690,6 +696,8 @@ impl GlobalSearch {
         let net: Vec<Arc<IndexService>> =
             self.net.iter().filter_map(|n| n.service.clone()).collect();
         let history = crate::search_history::SearchHistory::snapshot_for_search(cx);
+        let show_hidden =
+            SettingsStore::try_global(cx).is_some_and(|store| store.read(cx).settings.show_hidden);
         // Set when the returned task is dropped: the caller replaced it with a newer query, so
         // this one stops scanning instead of finishing for nobody.
         let cancel = Arc::new(AtomicBool::new(false));
@@ -701,6 +709,7 @@ impl GlobalSearch {
                     local: &service,
                     net: &net,
                     history,
+                    show_hidden,
                 },
                 &query,
                 limit,
@@ -862,6 +871,8 @@ struct Indexes<'a> {
     local: &'a IndexSet,
     net: &'a [Arc<IndexService>],
     history: Option<Arc<arke_core::frecency::FrecencySnapshot>>,
+    /// Whether hidden items are listed ("Show hidden items", Settings › Browsing).
+    show_hidden: bool,
 }
 
 /// Runs one "this PC" query: the one both the search box ([`GlobalSearch::search`]) and the
@@ -879,16 +890,18 @@ fn query_indexes(
         local: service,
         net,
         history,
+        show_hidden,
     } = indexes;
+    let show_hidden = *show_hidden;
     let signals = rank_signals(history.clone());
     let clock = crate::platform::sys::clock();
     // Top hits from each index, merged and ordered by match quality, then by what the user opens
     // and where it is (`arke_core::rank`); picked by date or size, only by that.
     let pass = |names: NameMatch| -> Option<Vec<IndexHit>> {
         let wanted = Wanted { names, best };
-        let mut hits = service.search_until(query, clock, wanted, limit, false, cancel)?;
+        let mut hits = service.search_until(query, clock, wanted, limit, show_hidden, cancel)?;
         for service in *net {
-            hits.extend(service.search_until(query, clock, wanted, limit, false, cancel)?);
+            hits.extend(service.search_until(query, clock, wanted, limit, show_hidden, cancel)?);
         }
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -899,7 +912,7 @@ fn query_indexes(
             .as_ref()
             .filter(|_| best == BestBy::Match)
             .map_or_else(Vec::new, |history| {
-                service.frecent_hits(query, clock, names, false, history, FRECENT_MAX)
+                service.frecent_hits(query, clock, names, show_hidden, history, FRECENT_MAX)
             });
         let parsed = iq::Query {
             names,
@@ -970,6 +983,7 @@ pub(crate) fn search_published(
         local: &local,
         net: &net,
         history: crate::search_history::published_for_search(),
+        show_hidden: SHOW_HIDDEN.load(Ordering::Relaxed),
     };
     // One more than asked for tells whether there are more; only then are they counted.
     let mut hits = query_indexes(&indexes, query, limit + 1, false, BestBy::Match, cancel)
@@ -981,10 +995,11 @@ pub(crate) fn search_published(
     }
     hits.truncate(limit);
     let clock = crate::platform::sys::clock();
+    let show_hidden = indexes.show_hidden;
     let total = net
         .iter()
-        .map(|service| service.count_until(query, clock, NameMatch::Exact, false, cancel))
-        .chain([local.count_until(query, clock, NameMatch::Exact, false, cancel)])
+        .map(|service| service.count_until(query, clock, NameMatch::Exact, show_hidden, cancel))
+        .chain([local.count_until(query, clock, NameMatch::Exact, show_hidden, cancel)])
         .sum::<Option<usize>>();
     Ok((hits, total))
 }

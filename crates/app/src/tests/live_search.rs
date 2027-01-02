@@ -448,3 +448,31 @@ fn a_search_left_is_told_nothing(cx: &mut TestAppContext) {
     assert_eq!(pc.queries(), before);
     assert!(!pc.view.update(pc.cx, |v, _| v.pc_due()));
 }
+
+/// #3539: "This PC" search follows "Show hidden items": a hidden file is left out with the setting
+/// off, comes in when it is turned on and goes again when it is turned off.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn this_pc_search_lists_hidden_items_only_with_show_hidden_on(cx: &mut TestAppContext) {
+    // Hidden attribute (FILE_ATTRIBUTE_HIDDEN).
+    let hidden = Entry::new("report-hidden.txt", EntryKind::File, 1, None, 0x2);
+    let mut pc = Pc::search(
+        cx,
+        vec![file("report-visible.txt", 1), hidden],
+        "report",
+        false,
+    );
+    pc.wait_hits("the visible one", &["report-visible.txt"]);
+    let toggle = |pc: &mut Pc, on: bool| {
+        pc.cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                s.update(|st| st.show_hidden = on, cx);
+            });
+        });
+        pc.settle();
+    };
+    toggle(&mut pc, true);
+    pc.wait_hits("both", &["report-visible.txt", "report-hidden.txt"]);
+    toggle(&mut pc, false);
+    pc.wait_hits("the visible one again", &["report-visible.txt"]);
+}
